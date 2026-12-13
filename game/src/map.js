@@ -1,59 +1,68 @@
-// The climb: a branching map of 15 floors ending at the Keeper. Each floor
-// holds 2–4 rooms; edges link a room to the nearest rooms on the floor above,
-// so every route reaches the boss but no two runs walk the same road.
-export const NODE_KINDS = {
-  battle:   { icon: '⚔️', label: 'Battle' },
-  elite:    { icon: '💀', label: 'Elite' },
-  rest:     { icon: '🔥', label: 'Rest' },
-  shop:     { icon: '🛒', label: 'Shop' },
-  event:    { icon: '❓', label: 'Mystery' },
-  treasure: { icon: '💎', label: 'Treasure' },
-  boss:     { icon: '👑', label: 'THE KEEPER' },
-};
+// Fifteen-floor branching map. Floor 0 is the entry fight, floor 13 a
+// guaranteed rest, floor 14 the Keeper alone. Every node links upward to
+// one or two nodes on the next floor, and every node is reachable from
+// the floor below, so any route drawn on screen can really be walked.
+
 export const FLOORS = 15;
+export const NODE_META = {
+  battle: { icon: '⚔️', label: 'Battle' },
+  elite: { icon: '💀', label: 'Elite' },
+  rest: { icon: '🔥', label: 'Rest' },
+  shop: { icon: '🛒', label: 'Shop' },
+  event: { icon: '❓', label: 'Mystery' },
+  treasure: { icon: '💎', label: 'Treasure' },
+  boss: { icon: '👑', label: 'Boss' },
+};
+
+function nodeType(rng, floor) {
+  if (floor === 0) return 'battle';
+  if (floor === FLOORS - 2) return 'rest';
+  if (floor === FLOORS - 1) return 'boss';
+  return rng.weighted([
+    ['battle', 52], ['event', 14], ['elite', floor >= 4 ? 11 : 0],
+    ['rest', 10], ['shop', 8], ['treasure', 5],
+  ]);
+}
+
 export function generateMap(rng) {
-  const rows = [];
-  for (let floor = 0; floor < FLOORS; floor++) {
-    const isBoss = floor === FLOORS - 1;
-    const count = isBoss ? 1 : floor === 0 ? 3 : rng.int(2, 4);
+  const floors = [];
+  for (let f = 0; f < FLOORS; f++) {
+    const width = f === FLOORS - 1 ? 1 : f === 0 ? 3 : rng.int(3, 5);
     const row = [];
-    for (let i = 0; i < count; i++) {
-      let kind = 'battle';
-      if (isBoss) kind = 'boss';
-      else if (floor === 0) kind = 'battle';
-      else if (floor === FLOORS - 2) kind = rng.pick(['rest', 'rest', 'shop']);
-      else if (floor === 7) kind = i === 0 ? 'treasure' : rng.pick(['battle', 'event', 'shop']);
-      else kind = rng.weighted([['battle', 46], ['event', 16], ['elite', 13], ['rest', 12], ['shop', 13]]);
+    for (let i = 0; i < width; i++) {
       row.push({
-        id: `${floor}-${i}`, floor, index: i, kind,
-        x: count === 1 ? 0.5 : 0.14 + (0.72 * i) / (count - 1) + rng.float() * 0.03 - 0.015,
-        next: [], done: false,
+        id: `${f}-${i}`, floor: f, index: i,
+        x: width === 1 ? 0.5 : 0.12 + (0.76 * i) / (width - 1) + rng.next() * 0.03,
+        type: nodeType(rng, f), next: [], done: false,
       });
     }
-    rows.push(row);
+    floors.push(row);
   }
-  for (let floor = 0; floor < FLOORS - 1; floor++) {
-    for (const node of rows[floor]) {
-      const above = [...rows[floor + 1]].sort((a, b) => Math.abs(a.x - node.x) - Math.abs(b.x - node.x));
-      const links = node.floor === FLOORS - 2 ? above : above.slice(0, rng.chance(0.55) ? 2 : 1);
-      node.next = links.map(n => n.id);
+  // Link upward: each node reaches the nearest one or two above; then any
+  // orphan above is adopted by its nearest node below.
+  for (let f = 0; f < FLOORS - 1; f++) {
+    const below = floors[f];
+    const above = floors[f + 1];
+    for (const node of below) {
+      const sorted = [...above].sort((a, b) =>
+        Math.abs(a.x - node.x) - Math.abs(b.x - node.x));
+      node.next.push(sorted[0].id);
+      if (sorted[1] && rng.chance(0.45)) node.next.push(sorted[1].id);
     }
-    // every room above must be reachable from somewhere below
-    for (const up of rows[floor + 1]) {
-      if (!rows[floor].some(n => n.next.includes(up.id))) {
-        const nearest = [...rows[floor]].sort((a, b) => Math.abs(a.x - up.x) - Math.abs(b.x - up.x))[0];
+    for (const up of above) {
+      if (!below.some((n) => n.next.includes(up.id))) {
+        const nearest = [...below].sort((a, b) =>
+          Math.abs(a.x - up.x) - Math.abs(b.x - up.x))[0];
         nearest.next.push(up.id);
       }
     }
   }
-  return rows;
+  const byId = {};
+  for (const row of floors) for (const n of row) byId[n.id] = n;
+  return { floors, byId };
 }
-export function nodeById(rows, id) {
-  for (const row of rows) for (const n of row) if (n.id === id) return n;
-  return null;
-}
-export function reachableIds(rows, currentId) {
-  if (!currentId) return rows[0].map(n => n.id);
-  const cur = nodeById(rows, currentId);
-  return cur ? cur.next : [];
+
+export function reachableIds(map, currentId) {
+  if (!currentId) return map.floors[0].map((n) => n.id);
+  return map.byId[currentId].next;
 }

@@ -1,30 +1,19 @@
-// Emberfall Reliquary hand-in program (Node 22, standard library only).
-// The game is the static site under game/ — plain HTML/CSS/ES modules that a
-// desktop browser plays offline with no build step and no network request.
-// This program copies game/ and screenshots/ beside it into /output (or
-// MAKEFUN_OUTPUT_DIR outside the grader) and writes /output/dossier.json
-// with the kit's vendored buildDossier, byte for byte as the gate rebuilds it.
-//
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
-//   node serve.ts   # then open http://localhost:8080 to play
-// Deterministic: two runs over the same tree write byte-identical output.
+// Emberfall Reliquary — hand-in program (Node 22, standard library only).
+// Copies this repository's game/ and screenshots/ to the output directory
+// (/output in the grader, MAKEFUN_OUTPUT_DIR locally) and writes
+// dossier.json there with the vendored make.fun library, so the judge
+// reads exactly the screenshots and source outline of the shipped game.
 import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildDossier, type DossierCaps } from './vendor/makefun-game.ts';
+import { buildDossier, DossierError, type DossierCaps } from './vendor/makefun-game.ts';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
-const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const root = fileURLToPath(new URL('.', import.meta.url));
+const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) {
-  cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
-}
-
-// The gate's caps: dossier text 160 KiB, at most 4 screenshots of 256 KiB,
-// game/ at most 993 entries and 48 MiB, paths at most 1000 bytes.
+// The scorer's caps: dossier text budget, screenshot count/size, and the
+// game/ tree limits. Only text_max_bytes shapes the dossier bytes; the
+// rest make buildDossier refuse an entry the scorer would refuse.
 const caps: DossierCaps = {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
@@ -32,10 +21,23 @@ const caps: DossierCaps = {
   game_max_bytes: 50331648,
   game_path_max_bytes: 1000,
 };
+
+function copyTree(name: string): void {
+  const from = join(root, name);
+  const to = join(outDir, name);
+  mkdirSync(to, { recursive: true });
+  if (existsSync(from)) cpSync(from, to, { recursive: true });
+}
+
+mkdirSync(outDir, { recursive: true });
+copyTree('game');
+copyTree('screenshots');
+
 try {
-  writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
-  console.log('dossier.json written');
+  // dossier.json is the judge's view: screenshots plus the source outline.
+  writeFileSync(join(outDir, 'dossier.json'), buildDossier(outDir, caps));
 } catch (err) {
-  console.error(`main.ts: no dossier.json written: ${(err as Error).message}`);
+  if (!(err instanceof DossierError)) throw err;
+  console.error(`main.ts: no dossier.json written: ${err.message}`);
   process.exitCode = 1;
 }

@@ -1,715 +1,866 @@
-// Emberfall Reliquary — a complete roguelike deckbuilder in the browser.
-// Climb a 15-floor branching map, fight telegraphed foes with a hand of cards
-// and 3 Energy a turn, draft a new card after every battle, spend gold in
-// shops, rest or upgrade at campfires, collect relics and potions, and face
-// the Reliquary Keeper at the top. One run, permadeath, seeded randomness.
-import { Rng } from './rng.js';
-import { CARDS, FOES, RELICS, POTIONS, EVENTS, cardDef, cardText, starterDeck } from './cards.js';
-import { NODE_KINDS, FLOORS, generateMap, nodeById, reachableIds } from './map.js';
+// Emberfall Reliquary engine: run state, combat, rewards, shop, rest,
+// events and every screen's rendering and input. Data lives in cards.js,
+// the map in map.js; this file is the rules and the table they play on.
+import { CARDS, CARD_BY_ID, STARTER_DECK, ENEMIES, RELICS, POTIONS, EVENTS,
+  cardFx, cardCost, describeCard } from './cards.js';
+import { FLOORS, NODE_META, generateMap, reachableIds } from './map.js';
+import { makeRng } from './rng.js';
 import { sfx, setMuted, isMuted } from './audio.js';
-import { applyShot } from './shots.js';
 
-const $ = sel => document.querySelector(sel);
-const stage = $('#stage');
-const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+const $app = document.getElementById('app');
+const $floaters = document.getElementById('floaters');
+let uid = 1;
+const inst = (id, up = false) => ({ uid: uid++, id, up });
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) =>
+  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-export const G = {
-  screen: 'title', rng: new Rng(1), seed: 1,
-  hp: 72, maxHp: 72, gold: 99, deck: [], relics: [], potions: [],
-  map: [], currentNode: null, combat: null, view: null,
-  stats: { kills: 0, cardsPlayed: 0, goldEarned: 0, floors: 0 },
-  quillUsed: false, removeCost: 75,
+export const S = {
+  screen: 'title', seed: 7, rng: makeRng(7),
+  hp: 75, maxHp: 75, gold: 99, deck: [], relics: [], potions: [],
+  map: null, nodeId: null, floor: 0, battle: null, reward: null,
+  shop: null, event: null, selected: -1, overlay: null, busy: false,
+  kills: 0, elites: 0, phoenixUsed: false, message: '', lastScore: 0,
 };
-const hasRelic = id => G.relics.some(r => r.id === id);
-function toast(msg) {
-  const t = $('#toast'); t.textContent = msg; t.classList.add('show');
-  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 2400);
+const hasRelic = (id) => S.relics.includes(id);
+
+// ---------- run setup ----------
+export function newRun(seed) {
+  S.seed = seed;
+  S.rng = makeRng(seed);
+  S.maxHp = 75; S.hp = 75; S.gold = 99;
+  S.deck = STARTER_DECK.map((id) => inst(id));
+  S.relics = []; S.potions = [null, null, null];
+  S.map = generateMap(S.rng);
+  S.nodeId = null; S.floor = 0; S.battle = null; S.reward = null;
+  S.kills = 0; S.elites = 0; S.phoenixUsed = false; S.selected = -1;
+  S.screen = 'map'; S.message = 'Choose your first step into the reliquary.';
 }
 
-// ---------------------------------------------------------------- run setup
-export function startRun(seed) {
-  G.seed = seed >>> 0; G.rng = new Rng(G.seed);
-  G.maxHp = 72; G.hp = 72; G.gold = 99;
-  G.deck = starterDeck(); G.relics = []; G.potions = [{ ...POTIONS[0] }];
-  G.map = generateMap(G.rng); G.currentNode = null; G.combat = null;
-  G.stats = { kills: 0, cardsPlayed: 0, goldEarned: 0, floors: 0 };
-  G.quillUsed = false; G.removeCost = 75;
-  G.screen = 'map'; render();
-}
-function gainRelic(relic) {
-  if (!relic || hasRelic(relic.id)) return;
-  G.relics.push(relic);
-  if (relic.id === 'heart') { G.maxHp += 14; G.hp = Math.min(G.maxHp, G.hp + 14); }
-  toast(`Relic gained: ${relic.icon} ${relic.name}`);
+function gainRelic(id) {
+  if (!id || hasRelic(id)) return null;
+  S.relics.push(id);
+  if (id === 'emberheart') { S.maxHp += 10; S.hp = Math.min(S.maxHp, S.hp + 10); }
+  if (id === 'miser') S.gold += 75;
+  return RELICS.find((r) => r.id === id);
 }
 function randomRelic() {
-  const pool = RELICS.filter(r => !hasRelic(r.id));
-  return pool.length ? G.rng.pick(pool) : null;
+  const pool = RELICS.filter((r) => !hasRelic(r.id));
+  return pool.length ? S.rng.pick(pool).id : null;
 }
-function draftChoices(n) {
-  const pool = CARDS.filter(c => c.rarity !== 'starter');
-  const out = [], seen = new Set();
-  let guard = 0;
-  while (out.length < n && guard++ < 200) {
-    const rarity = G.rng.weighted([['common', 58], ['uncommon', 32], ['rare', 10]]);
-    const c = G.rng.pick(pool.filter(x => x.rarity === rarity));
-    if (seen.has(c.id)) continue;
-    seen.add(c.id); out.push({ id: c.id, up: false });
-  }
-  return out;
+function gainPotion(id) {
+  const slot = S.potions.indexOf(null);
+  if (slot < 0) return false;
+  S.potions[slot] = id || S.rng.pick(POTIONS).id;
+  return true;
 }
 
-// ------------------------------------------------------------------- combat
-function makeFoe(key, floor) {
-  const d = FOES[key];
-  const scale = 1 + Math.max(0, floor - 4) * 0.035;
-  const hp = Math.round(G.rng.int(d.hp[0], d.hp[1]) * (d.boss ? 1 : scale));
-  return { key, name: d.name, icon: d.icon, hp, maxHp: hp, block: 0, str: 0,
-           weak: 0, vuln: 0, poison: 0, moveIdx: 0, elite: !!d.elite, boss: !!d.boss, uid: Math.random() };
+// ---------- combat ----------
+export function makeEnemy(id, hpOverride) {
+  const def = ENEMIES.find((e) => e.id === id);
+  const hp = hpOverride ?? S.rng.int(def.hp[0], def.hp[1]);
+  return { def, hp, maxHp: hpOverride !== undefined ? def.hp[1] : hp,
+    block: 0, status: {}, moveIdx: 0, intent: def.moves[0] };
 }
+
 function encounterFor(node) {
-  const f = node.floor;
-  if (node.kind === 'boss') return ['keeper'];
-  if (node.kind === 'elite') return [G.rng.pick(['sentinel', 'harpy'])];
-  const early = [['ashimp'], ['cultist'], ['slime'], ['ashimp', 'ashimp'], ['wraith']];
-  const mid = [['gargoyle'], ['knight'], ['witch'], ['ashimp', 'cultist'], ['slime', 'wraith'], ['gargoyle', 'ashimp']];
-  const late = [['golem'], ['knight', 'witch'], ['gargoyle', 'gargoyle'], ['witch', 'wraith'], ['knight', 'ashimp', 'ashimp']];
-  return G.rng.pick(f < 4 ? early : f < 10 ? mid : late);
+  if (node.type === 'boss') return ['keeper'];
+  if (node.type === 'elite') return [S.rng.pick(ENEMIES.filter((e) => e.tier === 'elite')).id];
+  const pool = ENEMIES.filter((e) => e.tier === 'normal');
+  const count = node.floor < 2 ? 1 : S.rng.weighted([[1, 45], [2, 45], [3, 10]]);
+  const ids = [];
+  for (let i = 0; i < count; i++) ids.push(S.rng.pick(pool).id);
+  return ids;
 }
-export function startCombat(node) {
-  const foes = encounterFor(node).map(k => makeFoe(k, node.floor));
-  G.combat = {
-    node, foes, turn: 0, energy: 3, maxEnergy: 3, busy: false, selected: -1, potionAim: -1,
-    drawPile: G.rng.shuffle(G.deck.map(c => ({ ...c }))), hand: [], discard: [], exhaust: [],
-    block: hasRelic('anchor') ? 10 : 0, str: hasRelic('bell') ? 1 : 0, dex: 0,
-    weak: 0, vuln: 0, regen: 0, thorns: 0, retain: false, firstAttack: true,
+
+export function startBattle(node) {
+  const B = {
+    node, enemies: encounterFor(node).map((id) => makeEnemy(id)),
+    drawPile: S.rng.shuffle(S.deck.map((c) => ({ ...c }))),
+    discard: [], exhaust: [], hand: [], energy: 3, maxEnergy: 3,
+    turn: 0, block: 0, status: {}, fumes: 0, retain: false, over: false,
   };
-  G.screen = 'combat';
+  S.battle = B;
+  if (hasRelic('ironboots')) B.block += 8;
+  if (hasRelic('warbanner')) B.status.str = 1;
+  if (hasRelic('thorncrown')) B.status.thorns = 3;
+  if (hasRelic('bloodvial')) S.hp = Math.min(S.maxHp, S.hp + 2);
+  S.screen = 'battle';
   beginPlayerTurn(true);
 }
+
 function drawCards(n) {
-  const C = G.combat;
+  const B = S.battle;
   for (let i = 0; i < n; i++) {
-    if (!C.drawPile.length) {
-      if (!C.discard.length) break;
-      C.drawPile = G.rng.shuffle(C.discard); C.discard = [];
+    if (!B.drawPile.length) {
+      if (!B.discard.length) return;
+      B.drawPile = S.rng.shuffle(B.discard);
+      B.discard = [];
     }
-    if (C.hand.length < 10) C.hand.push(C.drawPile.pop());
+    if (B.hand.length < 10) B.hand.push(B.drawPile.pop());
   }
-}
-function beginPlayerTurn(first = false) {
-  const C = G.combat;
-  C.turn++;
-  if (!first && !C.retain) C.block = 0;
-  C.energy = C.maxEnergy + (first && hasRelic('lantern') ? 1 : 0);
-  C.thorns = hasRelic('thorncrown') ? 2 : 0;
-  if (C.regen) healPlayer(C.regen);
-  drawCards(5 + (first && hasRelic('glove') ? 1 : 0));
-  C.selected = -1; C.busy = false;
-  render();
-  if (!first) banner(`TURN ${C.turn}`);
   sfx.draw();
 }
-function healPlayer(n) { G.hp = Math.min(G.maxHp, G.hp + n); }
-function damageFoe(foe, raw, opts = {}) {
-  const C = G.combat;
-  let dmg = raw + (opts.fromCard ? C.str : 0);
-  if (opts.fromCard && C.weak) dmg = Math.floor(dmg * 0.75);
-  if (foe.vuln && !opts.trueDmg) dmg = Math.floor(dmg * 1.5);
-  if (opts.fromCard && C.firstAttack && hasRelic('fang')) dmg += 6;
-  const blocked = Math.min(foe.block, dmg);
-  foe.block -= blocked; dmg -= blocked;
-  foe.hp -= dmg;
-  floater(foe, dmg > 0 ? `-${dmg}` : 'Blocked', dmg > 0 ? 'dmg' : 'block');
-  if (dmg > 0) { markHit(foe); sfx.hit(); }
-  if (foe.hp <= 0 && !foe.counted) { foe.counted = true; G.stats.kills++; sfx.death(); }
-  return dmg;
+
+function beginPlayerTurn(first = false) {
+  const B = S.battle;
+  B.turn++;
+  if (!first) {
+    if (B.retain) { /* block stays */ }
+    else if (hasRelic('anchor')) B.block = Math.floor(B.block / 2);
+    else B.block = 0;
+  }
+  tickStatusPlayer();
+  if (S.hp <= 0) return;
+  if (B.fumes) for (const e of B.enemies) if (e.hp > 0) addStatus(e, 'poison', B.fumes);
+  B.energy = B.maxEnergy + (first && hasRelic('lantern') ? 1 : 0);
+  drawCards(5 + (first && hasRelic('swiftquill') ? 1 : 0));
+  S.selected = -1;
+  banner(B.turn === 1 ? '⚔️ FIGHT!' : `TURN ${B.turn}`);
+  sfx.turn();
+  render();
 }
-function damagePlayer(raw, attacker) {
-  const C = G.combat;
+
+function tickStatusPlayer() {
+  const st = S.battle.status;
+  if (st.poison > 0) { hurtPlayer(st.poison, 'poison'); st.poison--; }
+  if (st.regen > 0) { healPlayer(st.regen); st.regen--; }
+}
+function addStatus(target, key, amt) {
+  target.status[key] = (target.status[key] || 0) + amt;
+}
+function healPlayer(n) {
+  S.hp = Math.min(S.maxHp, S.hp + n);
+  floater('hero', `+${n}`, 'heal');
+}
+function hurtPlayer(n, kind = 'dmg') {
+  if (n <= 0) return;
+  S.hp -= n;
+  floater('hero', `-${n}`, kind === 'poison' ? 'poison' : 'dmg');
+  shake('hero');
+  sfx.hurt();
+  if (S.hp <= 0) {
+    if (hasRelic('phoenix') && !S.phoenixUsed) {
+      S.phoenixUsed = true;
+      S.hp = Math.max(1, Math.floor(S.maxHp * 0.3));
+      banner('🐦‍🔥 PHOENIX ASH!');
+    } else endRun(false);
+  }
+}
+function damagePlayer(raw) {
+  const B = S.battle;
   let dmg = raw;
-  if (attacker && attacker.weak) dmg = Math.floor(dmg * 0.75);
-  if (C.vuln) dmg = Math.floor(dmg * 1.5);
-  const blocked = Math.min(C.block, dmg);
-  C.block -= blocked; dmg -= blocked;
-  G.hp -= dmg;
-  floater('hero', dmg > 0 ? `-${dmg}` : 'Blocked', dmg > 0 ? 'bad' : 'block');
-  if (dmg > 0) { markHit('hero'); sfx.hurt(); }
-  if (attacker && C.thorns && attacker.hp > 0) damageFoe(attacker, C.thorns, { trueDmg: true });
-  if (G.hp <= 0 && hasRelic('quill') && !G.quillUsed) {
-    G.quillUsed = true; G.hp = 12; toast('🪶 The Phoenix Quill burns — you survive at 12 HP!');
-    sfx.heal();
-  }
-  return dmg;
+  if (B.status.vuln > 0) dmg = Math.floor(dmg * 1.5);
+  const blocked = Math.min(B.block, dmg);
+  B.block -= blocked;
+  if (blocked) floater('hero', `🛡️ ${blocked}`, 'block');
+  hurtPlayer(dmg - blocked);
+  return dmg - blocked;
 }
-const needsTarget = d => !d.aoe && (d.dmg || d.poison || d.vuln || d.weak);
-async function playCard(handIdx, target) {
-  const C = G.combat; if (!C || C.busy) return;
-  const inst = C.hand[handIdx]; if (!inst) return;
-  const d = cardDef(inst);
-  if (d.cost > C.energy) { toast('Not enough Energy ⚡'); return; }
-  const alive = C.foes.filter(f => f.hp > 0);
-  if (needsTarget(d) && !target) {
-    if (alive.length === 1) target = alive[0];
-    else { C.selected = handIdx; render(); return; }
+function damageEnemy(enemy, raw, idx) {
+  let dmg = raw;
+  if (enemy.status.vuln > 0) dmg = Math.floor(dmg * 1.5);
+  const blocked = Math.min(enemy.block, dmg);
+  enemy.block -= blocked;
+  const dealt = dmg - blocked;
+  enemy.hp -= dealt;
+  floater(`enemy-${idx}`, dealt > 0 ? `-${dealt}` : '🛡️', 'dmg');
+  shake(`enemy-${idx}`);
+  if (enemy.hp <= 0 && !enemy.counted) {
+    enemy.counted = true;
+    S.kills++;
+    if (enemy.def.tier === 'elite') S.elites++;
+    sfx.death();
   }
-  C.busy = true; C.selected = -1;
-  C.energy -= d.cost;
-  C.hand.splice(handIdx, 1);
-  G.stats.cardsPlayed++;
-  sfx.card();
-  const targets = d.aoe ? alive : target ? [target] : [];
-  if (d.dmg) {
-    lunge('hero');
-    for (const t of targets) {
-      slash(t);
-      for (let h = 0; h < (d.hits || 1); h++) { if (t.hp > 0) damageFoe(t, d.dmg, { fromCard: true }); await sleep(130); }
-    }
-    C.firstAttack = false;
-  }
-  for (const t of targets) {
-    if (d.poison) { t.poison += d.poison; floater(t, `☠️ ${t.poison}`, 'heal'); }
-    if (d.vuln) { t.vuln += d.vuln; floater(t, '💥 Vulnerable', 'bad'); }
-    if (d.weak) { t.weak += d.weak; floater(t, '🌀 Weak', 'block'); }
-  }
-  if (d.block) { C.block += d.block + C.dex; floater('hero', `🛡️ +${d.block + C.dex}`, 'block'); sfx.block(); }
-  if (d.str) { C.str += d.str; floater('hero', `💪 +${d.str} STR`, 'dmg'); sfx.power(); }
-  if (d.dex) { C.dex += d.dex; floater('hero', `🧤 +${d.dex} DEX`, 'block'); }
-  if (d.regen) { C.regen += d.regen; floater('hero', `🌱 Regen ${C.regen}`, 'heal'); }
-  if (d.thorns) { C.thorns += d.thorns; floater('hero', `🌵 Thorns ${C.thorns}`, 'heal'); }
-  if (d.retainBlock) { C.retain = true; floater('hero', '🏛️ Block retained', 'block'); sfx.power(); }
-  if (d.energy) C.energy += d.energy;
-  if (d.heal) { healPlayer(d.heal); floater('hero', `+${d.heal} HP`, 'heal'); sfx.heal(); }
-  if (d.gold) { G.gold += d.gold; G.stats.goldEarned += d.gold; floater('hero', `+${d.gold} gold`, 'dmg'); sfx.coin(); }
-  if (d.selfDmg) { G.hp -= d.selfDmg; floater('hero', `-${d.selfDmg}`, 'bad'); }
-  if (d.draw) drawCards(d.draw);
-  (d.exhaust || d.type === 'power' ? C.exhaust : C.discard).push(inst);
-  render();
-  await sleep(240);
-  C.busy = false;
-  checkCombatEnd();
-  render();
-}
-async function endTurn() {
-  const C = G.combat; if (!C || C.busy) return;
-  C.busy = true; C.selected = -1;
-  C.discard.push(...C.hand); C.hand = [];
-  for (const f of C.foes) { if (f.weak) f.weak--; if (f.vuln) f.vuln--; }
-  render(); banner('FOE TURN'); await sleep(620);
-  for (const foe of C.foes) {
-    if (foe.hp <= 0 || G.hp <= 0) continue;
-    if (foe.poison > 0) {
-      damageFoe(foe, foe.poison, { trueDmg: true });
-      foe.poison--; render(); await sleep(420);
-      if (foe.hp <= 0) continue;
-    }
-    foe.block = 0;
-    const move = FOES[foe.key].moves[foe.moveIdx % FOES[foe.key].moves.length];
-    foe.moveIdx++;
-    const [kind, amount, hits] = move;
-    if (kind === 'hit' || kind === 'drain') {
-      lunge(foe);
-      for (let h = 0; h < (hits || 1); h++) {
-        slash('hero');
-        const dealt = damagePlayer(amount + foe.str, foe);
-        if (kind === 'drain' && dealt > 0) foe.hp = Math.min(foe.maxHp, foe.hp + dealt);
-        render(); await sleep(360);
-        if (G.hp <= 0) break;
-      }
-    } else if (kind === 'guard') { foe.block += amount; floater(foe, `🛡️ +${amount}`, 'block'); sfx.block(); render(); await sleep(420); }
-    else if (kind === 'buff') { foe.str += amount; floater(foe, `💪 +${amount} STR`, 'bad'); sfx.power(); render(); await sleep(420); }
-    else if (kind === 'hex') {
-      C.weak += 1; C.vuln += 1; floater('hero', '🌀 Weak + Vulnerable', 'bad'); sfx.hurt(); render(); await sleep(460);
-    }
-    if (checkCombatEnd()) return;
-  }
-  if (C.weak) C.weak--; if (C.vuln) C.vuln--;
-  if (checkCombatEnd()) return;
-  beginPlayerTurn();
-}
-function checkCombatEnd() {
-  const C = G.combat; if (!C) return true;
-  if (G.hp <= 0) { G.screen = 'gameover'; sfx.lose(); render(); return true; }
-  if (C.foes.every(f => f.hp <= 0)) {
-    const node = C.node;
-    if (hasRelic('vial')) healPlayer(3);
-    if (node.kind === 'boss') { G.screen = 'victory'; sfx.win(); render(); return true; }
-    let gold = node.kind === 'elite' ? G.rng.int(38, 55) : G.rng.int(14, 28);
-    if (hasRelic('coin')) gold = Math.round(gold * 1.25);
-    G.view = {
-      gold, choices: draftChoices(hasRelic('lens') ? 4 : 3),
-      relic: node.kind === 'elite' ? randomRelic() : null,
-      potion: G.rng.chance(0.4) && G.potions.length < 3 ? { ...G.rng.pick(POTIONS) } : null,
-      elite: node.kind === 'elite',
-    };
-    G.screen = 'reward'; sfx.coin(); render(); return true;
-  }
-  return false;
-}
-function intentOf(foe) {
-  const [kind, amount, hits] = FOES[foe.key].moves[foe.moveIdx % FOES[foe.key].moves.length];
-  if (kind === 'hit') {
-    let d = amount + foe.str; if (foe.weak) d = Math.floor(d * 0.75);
-    return { cls: '', text: `⚔️ ${d}${hits > 1 ? ` × ${hits}` : ''}`, title: `Will attack for ${d}${hits > 1 ? `, ${hits} times` : ''}` };
-  }
-  if (kind === 'drain') return { cls: '', text: `🩸 ${amount + foe.str}`, title: 'Will drain your HP to heal itself' };
-  if (kind === 'guard') return { cls: 'calm', text: `🛡️ ${amount}`, title: `Will gain ${amount} Block` };
-  if (kind === 'buff') return { cls: 'buff', text: `⬆️ STR +${amount}`, title: 'Will grow stronger' };
-  return { cls: 'buff', text: '🌀 Hex', title: 'Will make you Weak and Vulnerable' };
-}
-async function usePotion(idx, target) {
-  const C = G.combat; const p = G.potions[idx]; if (!p || !C || C.busy) return;
-  if (p.id === 'fire' && !target) {
-    const alive = C.foes.filter(f => f.hp > 0);
-    if (alive.length === 1) target = alive[0];
-    else { C.potionAim = idx; C.selected = -1; render(); toast('Choose a foe for the Fire Potion 🔥'); return; }
-  }
-  G.potions.splice(idx, 1); C.potionAim = -1;
-  if (p.id === 'fire') { slash(target); damageFoe(target, 18, { trueDmg: true }); }
-  if (p.id === 'block') { C.block += 14; floater('hero', '🛡️ +14', 'block'); sfx.block(); }
-  if (p.id === 'energy') C.energy += 2;
-  if (p.id === 'heal') { healPlayer(16); floater('hero', '+16 HP', 'heal'); sfx.heal(); }
-  if (p.id === 'draw') drawCards(3);
-  render(); await sleep(260); checkCombatEnd(); render();
+  return dealt;
 }
 
-// ---------------------------------------------------------------- map rooms
-function enterNode(node) {
-  G.currentNode = node.id; node.done = true;
-  G.stats.floors = Math.max(G.stats.floors, node.floor + 1);
-  sfx.click();
-  if (node.kind === 'battle' || node.kind === 'elite' || node.kind === 'boss') startCombat(node);
-  else if (node.kind === 'shop') {
-    G.view = {
-      cards: draftChoices(5).map(inst => ({ inst, price: priceOf(inst), sold: false })),
-      relic: randomRelic(), relicPrice: 150,
-      potions: [0, 1].map(() => ({ p: { ...G.rng.pick(POTIONS) }, price: 48, sold: false })),
-    };
-    G.screen = 'shop'; render();
-  } else if (node.kind === 'rest') { G.screen = 'rest'; render(); }
-  else if (node.kind === 'treasure') { G.view = { relic: randomRelic(), gold: G.rng.int(30, 60) }; G.screen = 'treasure'; render(); }
-  else { G.view = { event: G.rng.pick(EVENTS) }; G.screen = 'event'; render(); }
-}
-const priceOf = inst => ({ common: 48, uncommon: 76, rare: 128 }[cardDef(inst).rarity] || 60) + G.rng.int(-6, 8);
-function backToMap() { G.screen = 'map'; G.combat = null; render(); }
-function applyEvent(choice) {
-  const a = choice.apply;
-  if (a === 'heal18') healPlayer(18);
-  if (a === 'wish') { if (G.gold >= 30) { G.gold -= 30; gainRelic(randomRelic()); } else toast('Not enough gold'); }
-  if (a === 'upgradeRandom') {
-    const pool = G.deck.filter(c => !c.up);
-    if (pool.length) { const c = G.rng.pick(pool); c.up = true; toast(`Upgraded ${cardDef(c).name}+`); }
-  }
-  if (a === 'removeRandom' && G.deck.length > 5) {
-    const i = G.rng.int(0, G.deck.length - 1);
-    toast(`Removed ${cardDef(G.deck[i]).name}`); G.deck.splice(i, 1);
-  }
-  if (a === 'gamble') {
-    if (G.rng.chance(0.5)) { G.gold += 90; G.stats.goldEarned += 90; toast('🎲 The dice love you: +90 gold'); sfx.coin(); }
-    else { G.hp -= 12; toast('🎲 Snake eyes: −12 HP'); sfx.hurt(); }
-  }
-  if (a === 'feast') { G.maxHp += 6; G.hp = Math.max(1, G.hp - 6); }
-  if (a === 'fruit') { G.gold += 25; if (G.potions.length < 3) G.potions.push({ ...G.rng.pick(POTIONS) }); }
-  if (G.hp <= 0) { G.screen = 'gameover'; render(); return; }
-  backToMap();
-}
-function score() {
-  return G.stats.floors * 100 + G.stats.kills * 45 + G.deck.length * 12 +
-    G.relics.length * 80 + Math.max(0, G.hp) * 3 + G.gold;
+function needsTarget(card) {
+  const fx = cardFx(card, false);
+  return (fx.dmg && !fx.aoe) || fx.slam || fx.catalyst;
 }
 
-// ------------------------------------------------------------------ effects
-function fighterEl(who) {
-  return who === 'hero' ? stage.querySelector('[data-hero]') : stage.querySelector(`[data-foe="${who.uid}"]`);
-}
-// Damage numbers must survive the re-render that follows every action, so
-// they are remembered briefly and re-attached by renderCombat.
-const pendingFloaters = [];
-function floater(who, text, cls) {
-  pendingFloaters.push({ key: who === 'hero' ? 'hero' : who.uid, text, cls, at: Date.now() });
-  spawnFloater(who, text, cls);
-}
-function spawnFloater(who, text, cls) {
-  const el = fighterEl(who); if (!el) return;
-  const f = document.createElement('div');
-  f.className = `floater ${cls}`; f.textContent = text;
-  f.style.left = `${42 + Math.random() * 16}%`;
-  el.appendChild(f); setTimeout(() => f.remove(), 1100);
-}
-function restoreFloaters() {
-  const now = Date.now();
-  for (let i = pendingFloaters.length - 1; i >= 0; i--) {
-    if (now - pendingFloaters[i].at > 950) pendingFloaters.splice(i, 1);
-  }
-  for (const p of pendingFloaters) {
-    spawnFloater(p.key === 'hero' ? 'hero' : { uid: p.key }, p.text, p.cls);
-  }
-}
-function markHit(who) { const el = fighterEl(who); if (el) { el.classList.remove('hit'); void el.offsetWidth; el.classList.add('hit'); } }
-function lunge(who) { const el = fighterEl(who); if (el) { el.classList.remove('lunge'); void el.offsetWidth; el.classList.add('lunge'); } }
-function slash(who) {
-  const el = fighterEl(who); if (!el) return;
-  const s = document.createElement('div'); s.className = 'slash';
-  el.appendChild(s); setTimeout(() => s.remove(), 340);
-}
-function banner(text) {
-  const b = document.createElement('div'); b.className = 'turn-banner'; b.textContent = text;
-  stage.appendChild(b); setTimeout(() => b.remove(), 1200);
-}
-
-// ------------------------------------------------------------------ renders
-function cardHtml(inst, extra = '') {
-  const d = cardDef(inst);
-  return `<div class="card ${d.type} ${d.rarity} ${inst.up ? 'upgraded' : ''} ${extra}" data-card>
-    <div class="cost">${d.cost}</div>
-    <div class="cname">${esc(d.name)}${inst.up ? '+' : ''}</div>
-    <div class="art">${d.icon}</div>
-    <div class="ctype">${d.type}</div>
-    <div class="ctext">${cardText(d)}</div>
-    <div class="rarity">${d.rarity}</div></div>`;
-}
-function statusChips(o, isHero) {
-  const chips = [];
-  if (o.str) chips.push(`💪 STR ${o.str}`);
-  if (isHero && o.dex) chips.push(`🧤 DEX ${o.dex}`);
-  if (o.weak) chips.push(`🌀 Weak ${o.weak}`);
-  if (o.vuln) chips.push(`💥 Vuln ${o.vuln}`);
-  if (!isHero && o.poison) chips.push(`☠️ Poison ${o.poison}`);
-  if (isHero && o.regen) chips.push(`🌱 Regen ${o.regen}`);
-  if (isHero && o.thorns) chips.push(`🌵 Thorns ${o.thorns}`);
-  if (isHero && o.retain) chips.push('🏛️ Retain');
-  return chips.map(c => `<span class="chip">${c}</span>`).join('');
-}
-function relicRow(clickablePotions) {
-  const relics = G.relics.map(r => `<div class="relic" title="${esc(r.name)} — ${esc(r.text)}">${r.icon}</div>`).join('');
-  const pots = G.potions.map((p, i) =>
-    `<div class="relic ${clickablePotions ? 'potion' : ''}" data-potion="${i}" title="${esc(p.name)} — ${esc(p.text)}${clickablePotions ? ' (click to use)' : ''}">${p.icon}</div>`).join('');
-  return `<div class="relic-row">${relics}${pots}</div>`;
-}
-function renderTop() {
-  const floor = G.currentNode ? nodeById(G.map, G.currentNode).floor + 1 : 0;
-  $('#run-stats').innerHTML = G.screen === 'title' ? '' :
-    `<span class="stat-hp">❤️ <b>${Math.max(0, G.hp)}/${G.maxHp}</b></span>
-     <span class="stat-gold">🪙 <b>${G.gold}</b> gold</span>
-     <span class="stat-floor">🗺 Floor <b>${floor}/${FLOORS}</b></span>
-     <span>Seed <b>${G.seed}</b></span>`;
-  $('#deck-count').textContent = G.deck.length;
-}
-function render() {
-  renderTop();
-  ({ title: renderTitle, map: renderMap, combat: renderCombat, reward: renderReward,
-     shop: renderShop, rest: renderRest, event: renderEvent, treasure: renderTreasure,
-     gameover: () => renderEnd(false), victory: () => renderEnd(true) }[G.screen] || renderTitle)();
-}
-function renderTitle() {
-  const best = Number(localStorage.getItem('emberfall-best') || 0);
-  stage.innerHTML = `<div class="screen">
-    <div style="font-size:74px">🏺</div>
-    <h1 class="title">EMBERFALL<br>RELIQUARY</h1>
-    <p class="subtitle">A roguelike deckbuilder. Climb 15 floors of a burning reliquary,
-      draft your deck card by card, read every foe's intent — and take the Keeper's crown,
-      or feed the embers.</p>
-    <div class="legend"><span>⚔️ Battle</span><span>💀 Elite</span><span>🔥 Rest</span>
-      <span>🛒 Shop</span><span>❓ Mystery</span><span>💎 Treasure</span><span>👑 Boss</span></div>
-    <button class="big-btn" id="start-run">▶ &nbsp;BEGIN THE CLIMB</button>
-    <p class="hint">Click a card to play it · <kbd>1</kbd>–<kbd>9</kbd> play by number ·
-      <kbd>Space</kbd> end turn · <kbd>D</kbd> deck · <kbd>M</kbd> mute
-      ${best ? `· Best score <b>${best}</b>` : ''}</p></div>`;
-  $('#start-run').onclick = () => { sfx.power(); startRun((Math.random() * 1e9) | 0); };
-}
-function renderMap() {
-  const reach = reachableIds(G.map, G.currentNode);
-  const rowH = 96, H = FLOORS * rowH + 70, W = 860;
-  const pos = n => ({ x: n.x * W, y: H - 60 - n.floor * rowH });
-  let lines = '';
-  for (const row of G.map) for (const n of row) for (const id of n.next) {
-    const a = pos(n), b = pos(nodeById(G.map, id));
-    const hot = reach.includes(id) && (G.currentNode === n.id || !G.currentNode);
-    lines += `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="${hot ? '#e8b64c' : '#5a4a7a'}"
-      stroke-width="${hot ? 3.5 : 2}" stroke-dasharray="7 6" opacity="${hot ? 0.95 : 0.5}"/>`;
-  }
-  const nodes = G.map.flat().map(n => {
-    const p = pos(n), k = NODE_KINDS[n.kind];
-    const cls = n.id === G.currentNode ? 'current' : reach.includes(n.id) ? 'reachable' : n.done ? 'done' : 'locked';
-    return `<button class="node ${n.kind} ${cls}" style="left:${p.x}px;top:${p.y}px" data-node="${n.id}"
-      ${cls === 'reachable' ? '' : 'disabled'} title="${k.label} — floor ${n.floor + 1}">${k.icon}<small>${k.label}</small></button>`;
-  }).join('');
-  stage.innerHTML = `<div class="map-wrap">
-    <div class="map-title">🗺 THE CLIMB — CHOOSE YOUR ROAD</div>
-    <div class="map-sub">Glowing rooms are within reach. Every road ends at the Keeper on floor ${FLOORS}.</div>
-    <div style="display:flex;justify-content:center;padding:6px 0">${relicRow(false)}</div>
-    <div class="map-board" style="height:${H}px"><svg viewBox="0 0 ${W} ${H}">${lines}</svg>${nodes}</div></div>`;
-  stage.querySelectorAll('[data-node]').forEach(el =>
-    el.onclick = () => enterNode(nodeById(G.map, el.dataset.node)));
-  const cur = stage.querySelector('.node.current, .node.reachable');
-  if (cur) cur.scrollIntoView({ block: 'center' });
-}
-function renderCombat() {
-  const C = G.combat; if (!C) return;
-  const aiming = C.selected >= 0 || C.potionAim >= 0;
-  const foes = C.foes.map(f => {
-    const intent = f.hp > 0 ? intentOf(f) : null;
-    return `<div class="fighter ${f.boss ? 'boss' : ''} ${f.hp <= 0 ? 'dead' : ''} ${aiming && f.hp > 0 ? 'targetable' : ''}"
-        data-foe="${f.uid}">
-      ${intent ? `<div class="intent ${intent.cls}" title="${intent.title}">${intent.text}</div>` : '<div style="height:36px"></div>'}
-      <div class="sprite">${f.icon}</div>
-      ${f.block ? `<div class="block-badge">🛡️ ${f.block}</div>` : ''}
-      <div class="fname">${esc(f.name)}${f.elite ? ' 💀' : ''}</div>
-      <div class="hpbar"><i style="width:${Math.max(0, f.hp / f.maxHp * 100)}%"></i><span>${Math.max(0, f.hp)} / ${f.maxHp}</span></div>
-      <div class="statuses">${statusChips(f, false)}</div></div>`;
-  }).join('');
-  const hand = C.hand.map((inst, i) => {
-    const d = cardDef(inst);
-    const n = C.hand.length, mid = (n - 1) / 2;
-    const rot = (i - mid) * 4.2, lift = Math.abs(i - mid) * 7;
-    const cls = `${d.cost <= C.energy && !C.busy ? 'playable' : 'unplayable'} ${C.selected === i ? 'selected' : ''}`;
-    return `<div data-hand="${i}" style="transform:rotate(${rot}deg) translateY(${lift}px);z-index:${i + 1}">${cardHtml(inst, cls)}</div>`;
-  }).join('');
-  stage.innerHTML = `<div class="combat">
-    <div class="arena"><div class="arena-floor"></div>
-      <div class="hero-side"><div class="fighter" data-hero>
-        <div style="height:36px">${relicRow(true)}</div>
-        <div class="sprite">🧙</div>
-        ${C.block ? `<div class="block-badge">🛡️ ${C.block}</div>` : ''}
-        <div class="fname">The Ember Pilgrim</div>
-        <div class="hpbar"><i style="width:${Math.max(0, G.hp / G.maxHp * 100)}%"></i><span>${Math.max(0, G.hp)} / ${G.maxHp}</span></div>
-        <div class="statuses">${statusChips(C, true)}</div></div></div>
-      <div class="foe-side">${foes}</div>
-    </div>
-    <div class="combat-bar">
-      <div class="pile"><div class="pile-icon">🂠</div>Draw<br><b>${C.drawPile.length}</b></div>
-      <div class="energy-orb"><div><b>${C.energy}</b><small> / ${C.maxEnergy} ⚡<br>ENERGY</small></div></div>
-      <div class="hand">${hand || '<p class="hint" style="align-self:center">No cards in hand — end your turn.</p>'}</div>
-      <div class="pile"><div class="pile-icon">🗑️</div>Discard<br><b>${C.discard.length}</b></div>
-      <button class="end-turn" id="end-turn" ${C.busy ? 'disabled' : ''}>END TURN ▸<br><small>Turn ${C.turn}</small></button>
-    </div></div>`;
-  stage.querySelectorAll('[data-hand]').forEach(el =>
-    el.onclick = () => playCard(Number(el.dataset.hand), null));
-  stage.querySelectorAll('[data-foe]').forEach(el => el.onclick = () => {
-    const foe = C.foes.find(f => String(f.uid) === el.dataset.foe);
-    if (!foe || foe.hp <= 0) return;
-    if (C.potionAim >= 0) usePotion(C.potionAim, foe);
-    else if (C.selected >= 0) playCard(C.selected, foe);
-  });
-  stage.querySelectorAll('[data-potion]').forEach(el =>
-    el.onclick = () => usePotion(Number(el.dataset.potion), null));
-  $('#end-turn').onclick = endTurn;
-  restoreFloaters();
-}
-function renderReward() {
-  const v = G.view;
-  stage.innerHTML = `<div class="screen">
-    <div class="panel" style="max-width:980px">
-      <h2>${v.elite ? '💀 ELITE SLAIN!' : '⚔️ VICTORY!'}</h2>
-      <p>The embers settle. Spoils: <b style="color:var(--gold)">🪙 ${v.gold} gold</b>
-      ${v.relic ? `· Relic <b>${v.relic.icon} ${esc(v.relic.name)}</b> — ${esc(v.relic.text)}` : ''}
-      ${v.potion ? `· Potion <b>${v.potion.icon} ${esc(v.potion.name)}</b>` : ''}</p>
-      <p style="margin-top:8px">Draft <b>one card</b> into your deck (${G.deck.length} cards), or skip to keep it lean:</p>
-    </div>
-    <div class="card-row">${v.choices.map((c, i) => `<div data-draft="${i}">${cardHtml(c)}</div>`).join('')}</div>
-    <button class="ghost-btn" id="skip-draft" style="font-size:17px;padding:10px 30px">Skip — take only the gold</button>
-  </div>`;
-  const collect = inst => {
-    G.gold += v.gold; G.stats.goldEarned += v.gold;
-    if (v.relic) gainRelic(v.relic);
-    if (v.potion && G.potions.length < 3) G.potions.push(v.potion);
-    if (inst) { G.deck.push(inst); toast(`Added ${cardDef(inst).name} to your deck`); }
-    sfx.coin(); backToMap();
-  };
-  stage.querySelectorAll('[data-draft]').forEach(el => el.onclick = () => collect(v.choices[Number(el.dataset.draft)]));
-  $('#skip-draft').onclick = () => collect(null);
-}
-function renderShop() {
-  const v = G.view;
-  stage.innerHTML = `<div class="screen" style="justify-content:flex-start;overflow-y:auto">
-    <div class="panel"><h2>🛒 THE ASH PEDDLER</h2>
-      <p>“Cards, relics, potions — all looted fair and square.” &nbsp; You carry <b style="color:var(--gold)">🪙 ${G.gold}</b></p></div>
-    <div class="shop-grid">
-      ${v.cards.map((s, i) => `<div class="shop-item">${s.sold ? '<div class="card" style="opacity:.3;display:grid;place-items:center;font-size:34px">SOLD</div>' : cardHtml(s.inst)}
-        <div class="price">🪙 ${s.price}<button class="small-btn" data-buy-card="${i}" ${s.sold || G.gold < s.price ? 'disabled' : ''}>Buy</button></div></div>`).join('')}
-    </div>
-    <div class="choice-row">
-      ${v.relic ? `<div class="panel choice"><div class="big-icon">${v.relic.icon}</div><h3>${esc(v.relic.name)}</h3>
-        <p>${esc(v.relic.text)}</p><div class="price">🪙 ${v.relicPrice}
-        <button class="small-btn" id="buy-relic" ${G.gold < v.relicPrice ? 'disabled' : ''}>Buy relic</button></div></div>` : ''}
-      ${v.potions.map((s, i) => `<div class="panel choice"><div class="big-icon">${s.p.icon}</div><h3>${esc(s.p.name)}</h3>
-        <p>${esc(s.p.text)}</p><div class="price">🪙 ${s.price}
-        <button class="small-btn" data-buy-potion="${i}" ${s.sold || G.gold < s.price || G.potions.length >= 3 ? 'disabled' : ''}>Buy</button></div></div>`).join('')}
-      <div class="panel choice"><div class="big-icon">✂️</div><h3>Card Removal</h3>
-        <p>The peddler burns one card from your deck forever. A lean deck draws its best cards.</p>
-        <div class="price">🪙 ${G.removeCost}<button class="small-btn" id="buy-remove" ${G.gold < G.removeCost ? 'disabled' : ''}>Remove…</button></div></div>
-    </div>
-    <button class="big-btn" id="leave-shop">Leave shop ▸</button></div>`;
-  stage.querySelectorAll('[data-buy-card]').forEach(el => el.onclick = () => {
-    const s = v.cards[Number(el.dataset.buyCard)];
-    G.gold -= s.price; s.sold = true; G.deck.push(s.inst); sfx.coin(); render();
-  });
-  stage.querySelectorAll('[data-buy-potion]').forEach(el => el.onclick = () => {
-    const s = v.potions[Number(el.dataset.buyPotion)];
-    G.gold -= s.price; s.sold = true; G.potions.push(s.p); sfx.coin(); render();
-  });
-  const br = $('#buy-relic');
-  if (br) br.onclick = () => { G.gold -= v.relicPrice; gainRelic(v.relic); v.relic = null; sfx.coin(); render(); };
-  $('#buy-remove').onclick = () => openDeckPicker('Choose a card to remove forever', inst => {
-    G.deck.splice(G.deck.indexOf(inst), 1); G.gold -= G.removeCost; G.removeCost += 25;
-    closeModal(); toast(`Removed ${cardDef(inst).name}`); render();
-  });
-  $('#leave-shop').onclick = backToMap;
-}
-function renderRest() {
-  const healAmt = Math.round(G.maxHp * 0.3);
-  stage.innerHTML = `<div class="screen">
-    <div style="font-size:70px">🔥</div>
-    <div class="panel"><h2>A QUIET CAMPFIRE</h2>
-      <p>Embers, a kettle, and a moment where nothing is trying to kill you. HP ${G.hp}/${G.maxHp}.</p></div>
-    <div class="choice-row">
-      <div class="panel choice" id="rest-heal"><div class="big-icon">🍲</div><h3>Rest</h3>
-        <p>Heal <b>${healAmt} HP</b> (30% of max)${hasRelic('boots') ? ' and gain 40 gold' : ''}.</p></div>
-      <div class="panel choice" id="rest-upgrade"><div class="big-icon">🔨</div><h3>Smith</h3>
-        <p>Upgrade one card in your deck — bigger numbers, forever.</p></div>
-    </div></div>`;
-  $('#rest-heal').onclick = () => {
-    healPlayer(healAmt); if (hasRelic('boots')) G.gold += 40;
-    sfx.heal(); toast(`Healed ${healAmt} HP`); backToMap();
-  };
-  $('#rest-upgrade').onclick = () => openDeckPicker('Choose a card to upgrade', inst => {
-    inst.up = true; closeModal(); sfx.power(); toast(`Upgraded ${cardDef(inst).name}+`); backToMap();
-  }, c => !c.up);
-}
-function renderEvent() {
-  const ev = G.view.event;
-  stage.innerHTML = `<div class="screen">
-    <div style="font-size:70px">${ev.icon}</div>
-    <div class="panel" style="max-width:720px"><h2>${esc(ev.title)}</h2><p>${esc(ev.text)}</p></div>
-    <div class="choice-row">${ev.choices.map((c, i) =>
-      `<div class="panel choice" data-choice="${i}"><h3>${esc(c.label)}</h3><p>${esc(c.detail)}</p></div>`).join('')}
-    </div></div>`;
-  stage.querySelectorAll('[data-choice]').forEach(el =>
-    el.onclick = () => applyEvent(ev.choices[Number(el.dataset.choice)]));
-}
-function renderTreasure() {
-  const v = G.view;
-  stage.innerHTML = `<div class="screen">
-    <div style="font-size:84px">💎</div>
-    <div class="panel"><h2>A RELIQUARY CACHE</h2>
-      <p>Inside, wrapped in scorched silk: <b style="color:var(--gold)">🪙 ${v.gold} gold</b>
-      ${v.relic ? `and the <b>${v.relic.icon} ${esc(v.relic.name)}</b> — ${esc(v.relic.text)}` : ''}</p></div>
-    <button class="big-btn" id="take-treasure">Take it all ▸</button></div>`;
-  $('#take-treasure').onclick = () => {
-    G.gold += v.gold; G.stats.goldEarned += v.gold;
-    if (v.relic) gainRelic(v.relic);
-    sfx.coin(); backToMap();
-  };
-}
-function renderEnd(won) {
-  const s = score();
-  const best = Math.max(s, Number(localStorage.getItem('emberfall-best') || 0));
-  localStorage.setItem('emberfall-best', String(best));
-  stage.innerHTML = `<div class="screen">
-    <div style="font-size:88px">${won ? '👑' : '💀'}</div>
-    <h1 class="title" style="font-size:52px">${won ? 'THE CROWN IS YOURS' : 'THE EMBERS CLAIM YOU'}</h1>
-    <p class="subtitle">${won
-      ? 'The Keeper crumbles to warm ash. The reliquary is quiet, and every card you drafted tells the story of the climb.'
-      : `Your run ends on floor ${G.stats.floors} of ${FLOORS}. The deck you built dies with you — the next pilgrim starts fresh.`}</p>
-    <div class="panel score-line">
-      Floors climbed <b>${G.stats.floors}/${FLOORS}</b> · Foes slain <b>${G.stats.kills}</b> ·
-      Cards played <b>${G.stats.cardsPlayed}</b><br>
-      Deck <b>${G.deck.length} cards</b> · Relics <b>${G.relics.length}</b> · Gold earned <b>${G.stats.goldEarned}</b><br>
-      Score <b>${s}</b> · Best <b>${best}</b> · Seed <b>${G.seed}</b>
-    </div>
-    <div>${relicRow(false)}</div>
-    <button class="big-btn" id="again">↻ &nbsp;NEW RUN</button></div>`;
-  $('#again').onclick = () => startRun((Math.random() * 1e9) | 0);
-}
-
-// ------------------------------------------------------------------- modals
-function openModal(html) {
-  $('#modal-card').innerHTML = html;
-  $('#modal').classList.remove('hidden');
-}
-function closeModal() { $('#modal').classList.add('hidden'); }
-function openDeckPicker(title, onPick, filter = () => true) {
-  const list = G.deck.filter(filter);
-  openModal(`<div class="panel"><h2>${esc(title)}</h2>
-    <div class="deck-grid">${list.map((c, i) => `<div data-pick="${i}" style="cursor:pointer">${cardHtml(c)}</div>`).join('') || '<p>No eligible cards.</p>'}</div>
-    <p><button class="ghost-btn" id="modal-close">Cancel</button></p></div>`);
-  document.querySelectorAll('[data-pick]').forEach(el => el.onclick = () => onPick(list[Number(el.dataset.pick)]));
-  $('#modal-close').onclick = closeModal;
-}
-function openDeckView() {
-  const counts = {};
-  for (const c of G.deck) { const k = c.id + (c.up ? '+' : ''); counts[k] = (counts[k] || 0) + 1; }
-  openModal(`<div class="panel"><h2>🂠 YOUR DECK — ${G.deck.length} CARDS</h2>
-    <p>${Object.entries(counts).map(([k, n]) => `${n}× ${esc(cardDef({ id: k.replace('+', ''), up: k.endsWith('+') }).name)}${k.endsWith('+') ? '+' : ''}`).join(' · ')}</p>
-    <div class="deck-grid">${[...G.deck].sort((a, b) => cardDef(a).cost - cardDef(b).cost).map(c => cardHtml(c)).join('')}</div>
-    <p><button class="ghost-btn" id="modal-close">Close (Esc)</button></p></div>`);
-  $('#modal-close').onclick = closeModal;
-}
-function openHelp() {
-  openModal(`<div class="panel" style="text-align:left"><h2>HOW TO PLAY</h2>
-    <p style="text-align:left;line-height:1.65">
-    🗺 <b>Climb:</b> pick a glowing room on the map. Battles draft cards, elites drop relics,
-    shops sell power, campfires heal or upgrade. Floor ${FLOORS} holds the Keeper.<br>
-    ⚔️ <b>Combat:</b> you have <b>3 Energy ⚡</b> and draw 5 cards each turn. Click a card to play it;
-    attacks ask for a target when several foes stand. Block absorbs damage, then expires.<br>
-    👁 <b>Intents:</b> the banner over each foe is exactly what it will do next — plan around it.
-    Weak foes hit softer, Vulnerable foes take +50%, Poison ticks through Block.<br>
-    🂠 <b>Deckbuilding:</b> a lean, upgraded deck beats a fat one. Remove weak cards, chase combos:
-    Strength + multi-hit, Poison + stall, Block + Thorns.<br>
-    ⌨️ <kbd>1</kbd>–<kbd>9</kbd> play card · <kbd>Space</kbd> end turn · <kbd>D</kbd> deck · <kbd>M</kbd> mute · <kbd>Esc</kbd> cancel</p>
-    <p><button class="ghost-btn" id="modal-close">Close</button></p></div>`);
-  $('#modal-close').onclick = closeModal;
-}
-
-// -------------------------------------------------------------------- input
-$('#btn-deck').onclick = () => { if (G.screen !== 'title') openDeckView(); };
-$('#btn-map').onclick = () => {
-  if (G.screen === 'map' || G.screen === 'title') return;
-  toast('🗺 Finish the current room — the road waits beyond it');
-};
-$('#btn-help').onclick = openHelp;
-$('#btn-sound').onclick = e => { setMuted(!isMuted()); e.target.textContent = isMuted() ? '✕' : '♪'; };
-$('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
-document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') {
-    closeModal();
-    if (G.combat) { G.combat.selected = -1; G.combat.potionAim = -1; if (G.screen === 'combat') render(); }
+export function playCard(handIdx, targetIdx = -1) {
+  const B = S.battle;
+  const held = B.hand[handIdx];
+  if (!held || S.busy || B.over) return;
+  const card = CARD_BY_ID[held.id];
+  const cost = cardCost(card, held.up);
+  if (cost > B.energy) return;
+  const fx = cardFx(card, held.up);
+  if (needsTarget(card) && targetIdx < 0) {
+    S.selected = S.selected === handIdx ? -1 : handIdx;
+    sfx.click();
+    render();
     return;
   }
-  if (e.key === 'm' || e.key === 'M') { $('#btn-sound').click(); return; }
-  if ((e.key === 'd' || e.key === 'D') && G.screen !== 'title') { openDeckView(); return; }
-  if (G.screen !== 'combat' || !G.combat || G.combat.busy) return;
-  if (e.key === ' ' || e.key === 'e' || e.key === 'E') { e.preventDefault(); endTurn(); }
-  const n = Number(e.key);
-  if (n >= 1 && n <= 9 && G.combat.hand[n - 1]) playCard(n - 1, null);
+  B.energy -= cost;
+  B.hand.splice(handIdx, 1);
+  S.selected = -1;
+  const targets = fx.aoe
+    ? B.enemies.map((e, i) => [e, i]).filter(([e]) => e.hp > 0)
+    : targetIdx >= 0 ? [[B.enemies[targetIdx], targetIdx]] : [];
+  let hitsLanded = 0;
+  for (const [enemy, idx] of targets) {
+    if (fx.catalyst) { addStatus(enemy, 'poison', enemy.status.poison || 0); sfx.poison(); }
+    const hits = fx.hits || 1;
+    for (let h = 0; h < hits; h++) {
+      if (enemy.hp <= 0) break;
+      let base = fx.slam ? B.block : (fx.dmg || 0);
+      if (fx.dmg || fx.slam) {
+        base += B.status.str || 0;
+        if (B.status.weak > 0) base = Math.floor(base * 0.75);
+        damageEnemy(enemy, Math.max(0, base), idx);
+        hitsLanded++;
+        if (hasRelic('venomring')) addStatus(enemy, 'poison', 1);
+      }
+    }
+    if (fx.poison) addStatus(enemy, 'poison', fx.poison);
+    if (fx.vuln) addStatus(enemy, 'vuln', fx.vuln);
+    if (fx.weak) addStatus(enemy, 'weak', fx.weak);
+  }
+  if (fx.dmg || fx.slam) (fx.dmg >= 16 ? sfx.heavy : sfx.slash)();
+  else sfx.play();
+  if (fx.block) { B.block += fx.block + (B.status.dex || 0); floater('hero', `🛡️ +${fx.block + (B.status.dex || 0)}`, 'block'); sfx.block(); }
+  if (fx.str) addStatus(B, 'str', fx.str);
+  if (fx.dex) addStatus(B, 'dex', fx.dex);
+  if (fx.thorns) addStatus(B, 'thorns', fx.thorns);
+  if (fx.regen) addStatus(B, 'regen', fx.regen);
+  if (fx.fumes) B.fumes += fx.fumes;
+  if (fx.retain) B.retain = true;
+  if (fx.energy) B.energy += fx.energy;
+  if (fx.heal) { healPlayer(fx.heal); sfx.heal(); }
+  if (fx.healPerHit && hitsLanded) healPlayer(fx.healPerHit * hitsLanded);
+  if (fx.self) hurtPlayer(fx.self);
+  if (fx.draw) drawCards(fx.draw);
+  (fx.exhaust || card.type === 'power' ? B.exhaust : B.discard).push(held);
+  render();
+  checkBattleEnd();
+}
+
+function checkBattleEnd() {
+  const B = S.battle;
+  if (!B || B.over) return;
+  if (B.enemies.every((e) => e.hp <= 0)) {
+    B.over = true;
+    setTimeout(() => winBattle(), document.body.classList.contains('shot') ? 0 : 650);
+  }
+}
+
+function winBattle() {
+  const node = S.battle.node;
+  if (node.type === 'boss') { endRun(true); return; }
+  let gold = S.rng.int(14, 26) + node.floor * 2 + (node.type === 'elite' ? 30 : 0);
+  if (hasRelic('goldtooth')) gold = Math.floor(gold * 1.25);
+  S.gold += gold;
+  const choices = [];
+  const want = node.type === 'elite' ? 4 : 3;
+  while (choices.length < want) {
+    const roll = S.rng.next();
+    const rarity = roll < (node.type === 'elite' ? 0.18 : 0.1) ? 'rare'
+      : roll < 0.45 ? 'uncommon' : 'common';
+    const pool = CARDS.filter((c) => c.rarity === rarity && !choices.includes(c.id));
+    choices.push(S.rng.pick(pool).id);
+  }
+  S.reward = {
+    gold, choices,
+    relic: node.type === 'elite' ? gainRelic(randomRelic()) : null,
+    potion: S.rng.chance(0.4) && gainPotion() ? S.potions.find(Boolean) : null,
+    elite: node.type === 'elite',
+  };
+  S.battle = null;
+  S.screen = 'reward';
+  sfx.gold();
+  render();
+}
+
+export function endTurn() {
+  const B = S.battle;
+  if (!B || S.busy || B.over) return;
+  S.busy = true;
+  S.selected = -1;
+  B.discard.push(...B.hand);
+  B.hand = [];
+  if (B.status.weak > 0) B.status.weak--;
+  if (B.status.vuln > 0) B.status.vuln--;
+  render();
+  const actors = B.enemies.map((e, i) => [e, i]).filter(([e]) => e.hp > 0);
+  let step = 0;
+  const act = () => {
+    if (S.screen !== 'battle') { S.busy = false; return; }
+    if (step >= actors.length) {
+      for (const [e] of actors) {
+        if (e.status.weak > 0) e.status.weak--;
+        if (e.status.vuln > 0) e.status.vuln--;
+      }
+      S.busy = false;
+      if (B.enemies.every((e) => e.hp <= 0)) { checkBattleEnd(); return; }
+      beginPlayerTurn();
+      return;
+    }
+    const [enemy, idx] = actors[step++];
+    if (enemy.hp > 0) {
+      if (enemy.status.poison > 0) {
+        enemy.hp -= enemy.status.poison;
+        floater(`enemy-${idx}`, `☠️ -${enemy.status.poison}`, 'poison');
+        enemy.status.poison--;
+        sfx.poison();
+        if (enemy.hp <= 0 && !enemy.counted) { enemy.counted = true; S.kills++; sfx.death(); }
+      }
+      if (enemy.hp > 0) enemyAct(enemy, idx);
+      enemy.moveIdx++;
+      enemy.intent = enemy.def.moves[enemy.moveIdx % enemy.def.moves.length];
+    }
+    render();
+    setTimeout(act, 620);
+  };
+  setTimeout(act, 420);
+}
+
+function enemyAct(enemy, idx) {
+  const B = S.battle;
+  const move = enemy.intent;
+  if (move.kind === 'attack') {
+    for (let h = 0; h < (move.hits || 1); h++) {
+      let dmg = move.dmg + (enemy.status.str || 0);
+      if (enemy.status.weak > 0) dmg = Math.floor(dmg * 0.75);
+      const dealt = damagePlayer(Math.max(0, dmg));
+      if (dealt > 0 && B.status.thorns > 0) damageEnemy(enemy, B.status.thorns, idx);
+      if (S.hp <= 0) return;
+    }
+    sfx.slash();
+  } else if (move.kind === 'block') {
+    enemy.block += move.block;
+    floater(`enemy-${idx}`, `🛡️ +${move.block}`, 'block');
+    sfx.block();
+  } else if (move.kind === 'buff') {
+    addStatus(enemy, 'str', move.str);
+    floater(`enemy-${idx}`, `💪 +${move.str}`, 'gold');
+    sfx.buff();
+  } else if (move.kind === 'hex') {
+    if (move.weak) addStatus(B, 'weak', move.weak);
+    if (move.vuln) addStatus(B, 'vuln', move.vuln);
+    if (move.poison) addStatus(B, 'poison', move.poison);
+    floater('hero', '🔮 Hexed!', 'poison');
+    sfx.poison();
+  }
+}
+
+function usePotion(slot) {
+  const id = S.potions[slot];
+  if (!id) return;
+  const B = S.battle;
+  if (!B && id !== 'heal') { S.message = 'That potion needs a battle.'; render(); return; }
+  S.potions[slot] = null;
+  if (id === 'heal') { healPlayer(20); sfx.heal(); }
+  if (id === 'energy' && B) B.energy += 2;
+  if (id === 'strength' && B) addStatus(B, 'str', 2);
+  if (id === 'block' && B) B.block += 12;
+  if (id === 'poison' && B) B.enemies.forEach((e) => { if (e.hp > 0) addStatus(e, 'poison', 8); });
+  sfx.buff();
+  render();
+  checkBattleEnd();
+}
+
+// ---------- map nodes ----------
+export function enterNode(node) {
+  node.done = true;
+  S.nodeId = node.id;
+  S.floor = node.floor + 1;
+  if (node.type === 'battle' || node.type === 'elite' || node.type === 'boss') startBattle(node);
+  else if (node.type === 'rest') { S.screen = 'rest'; render(); }
+  else if (node.type === 'shop') openShop();
+  else if (node.type === 'event') { S.event = S.rng.pick(EVENTS); S.screen = 'event'; render(); }
+  else if (node.type === 'treasure') {
+    S.reward = { gold: 40, choices: [], relic: gainRelic(randomRelic()),
+      potion: gainPotion() ? S.potions.find(Boolean) : null, treasure: true };
+    S.gold += 40;
+    S.screen = 'reward';
+    sfx.gold();
+    render();
+  }
+}
+
+function openShop() {
+  const pool = CARDS.filter((c) => c.rarity !== 'starter');
+  const cards = S.rng.shuffle(pool).slice(0, 3).map((c) => ({
+    id: c.id, sold: false,
+    price: c.rarity === 'rare' ? S.rng.int(140, 170) : c.rarity === 'uncommon' ? S.rng.int(70, 95) : S.rng.int(45, 65),
+  }));
+  S.shop = { cards, relic: randomRelic(), relicPrice: 150, relicSold: false,
+    potion: S.rng.pick(POTIONS).id, potionPrice: 50, potionSold: false, removed: false };
+  S.screen = 'shop';
+  render();
+}
+
+function eventChoice(i) {
+  const ev = S.event;
+  let msg = 'You walk on, embers in your wake.';
+  if (ev.id === 'shrine') {
+    if (i === 0) { hurtPlayer(8); const r = gainRelic(randomRelic()); msg = r ? `The coals flare. You take the ${r.name}.` : 'The shrine is empty.'; }
+    if (i === 1) { healPlayer(12); msg = 'Warmth seeps into your bones. +12 HP.'; }
+  } else if (ev.id === 'font') {
+    if (i === 0) { S.gold += 90; S.maxHp -= 6; S.hp = Math.min(S.hp, S.maxHp); msg = 'Gold burns sweet. +90 gold, -6 Max HP.'; }
+    if (i === 1) { S.gold += 35; msg = 'A handful of warm coins. +35 gold.'; }
+  } else if (ev.id === 'forge') {
+    if (i === 0) {
+      const c = S.rng.pick(S.deck.filter((d) => !d.up));
+      if (c) { c.up = true; msg = `The anvil sings: ${CARD_BY_ID[c.id].name} upgraded.`; }
+    }
+    if (i === 1 && S.deck.length > 5) {
+      const gone = S.deck.splice(S.rng.int(0, S.deck.length - 1), 1)[0];
+      msg = `${CARD_BY_ID[gone.id].name} melts into slag. Removed from your deck.`;
+    }
+  } else if (ev.id === 'mirror') {
+    if (i === 0) {
+      const rank = { starter: 0, common: 1, uncommon: 2, rare: 3 };
+      const best = [...S.deck].sort((a, b) =>
+        rank[CARD_BY_ID[b.id].rarity] - rank[CARD_BY_ID[a.id].rarity])[0];
+      S.deck.push(inst(best.id, best.up));
+      msg = `Your reflection hands you another ${CARD_BY_ID[best.id].name}.`;
+    }
+    if (i === 1) { gainPotion(); S.gold += 40; msg = 'Glass rains like sparks. +40 gold and a potion.'; }
+  }
+  S.message = msg;
+  S.screen = 'map';
+  sfx.gold();
+  render();
+}
+
+function endRun(won) {
+  S.lastScore = S.floor * 100 + S.kills * 25 + S.elites * 75 + S.gold +
+    Math.max(0, S.hp) * 2 + (won ? 500 : 0);
+  const best = Number(localStorage.getItem('emberfall-best') || 0);
+  if (S.lastScore > best) localStorage.setItem('emberfall-best', String(S.lastScore));
+  S.screen = won ? 'victory' : 'defeat';
+  S.battle = null;
+  if (won) sfx.victory(); else sfx.death();
+  render();
+}
+
+// ---------- presentation helpers ----------
+function banner(text) {
+  const el = document.createElement('div');
+  el.className = 'turn-banner';
+  el.textContent = text;
+  $app.appendChild(el);
+  setTimeout(() => el.remove(), 1200);
+}
+function anchor(id) {
+  const el = document.querySelector(`[data-anchor="${id}"]`);
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  return { x: r.left + r.width / 2, y: r.top + r.height / 3 };
+}
+function floater(id, text, kind) {
+  const pos = anchor(id);
+  if (!pos) return;
+  const el = document.createElement('div');
+  el.className = `floater ${kind}`;
+  el.textContent = text;
+  el.style.left = `${pos.x}px`;
+  el.style.top = `${pos.y}px`;
+  $floaters.appendChild(el);
+  setTimeout(() => el.remove(), 1100);
+}
+function shake(id) {
+  const el = document.querySelector(`[data-anchor="${id}"]`);
+  if (!el) return;
+  el.classList.remove('shake');
+  void el.offsetWidth;
+  el.classList.add('shake');
+}
+
+const RARITY_GEM = { starter: '⚪', common: '🔵', uncommon: '🟣', rare: '🟡' };
+export function cardHtml(held, extra = '') {
+  const card = CARD_BY_ID[held.id];
+  const name = card.name + (held.up ? '+' : '');
+  return `<div class="card ${card.type} ${extra}" data-card="${held.uid}"
+    title="${esc(describeCard(card, held.up))}">
+    <div class="cost">${cardCost(card, held.up)}</div>
+    <div class="gem">${RARITY_GEM[card.rarity]}</div>
+    <div class="cname">${esc(name)}</div>
+    <div class="cart">${card.icon}</div>
+    <div class="ctype">${card.type} · ${card.rarity}</div>
+    <div class="ctext">${esc(describeCard(card, held.up))}</div>
+  </div>`;
+}
+
+function statusChips(status) {
+  const meta = { str: ['💪 Strength', 'good'], dex: ['👟 Dexterity', 'good'],
+    thorns: ['🌵 Thorns', 'good'], regen: ['💚 Regen', 'good'],
+    weak: ['⬇️ Weak', 'bad'], vuln: ['💔 Vulnerable', 'bad'], poison: ['☠️ Poison', 'poison'] };
+  return Object.entries(status).filter(([, v]) => v > 0)
+    .map(([k, v]) => `<span class="status ${meta[k][1]}">${meta[k][0]} ${v}</span>`).join('');
+}
+
+function intentHtml(enemy) {
+  const move = enemy.intent;
+  if (move.kind === 'attack') {
+    let dmg = move.dmg + (enemy.status.str || 0);
+    if (enemy.status.weak > 0) dmg = Math.floor(dmg * 0.75);
+    if (S.battle && S.battle.status.vuln > 0) dmg = Math.floor(dmg * 1.5);
+    return `<div class="intent attack">⚔️ ${dmg}${move.hits > 1 ? ` × ${move.hits}` : ''}</div>`;
+  }
+  if (move.kind === 'block') return `<div class="intent block">🛡️ Block ${move.block}</div>`;
+  if (move.kind === 'buff') return `<div class="intent buff">💪 Strength +${move.str}</div>`;
+  const bits = [];
+  if (move.weak) bits.push(`Weak ${move.weak}`);
+  if (move.vuln) bits.push(`Vulnerable ${move.vuln}`);
+  if (move.poison) bits.push(`Poison ${move.poison}`);
+  return `<div class="intent hex">🔮 Hex: ${bits.join(', ')}</div>`;
+}
+
+function topbar() {
+  const relics = S.relics.map((id) => {
+    const r = RELICS.find((x) => x.id === id);
+    return `<div class="relic" title="${esc(r.name)} — ${esc(r.text)}">${r.icon}</div>`;
+  }).join('');
+  const potions = S.potions.map((id, i) => {
+    if (!id) return '<div class="potion empty">·</div>';
+    const p = POTIONS.find((x) => x.id === id);
+    return `<button class="potion" data-potion="${i}" title="${esc(p.name)} — ${esc(p.text)}">${p.icon}</button>`;
+  }).join('');
+  return `<div class="topbar">
+    <div class="logo">EMBERFALL<small>RELIQUARY</small></div>
+    <div class="stat">❤️ ${Math.max(0, S.hp)}<span class="sub">/ ${S.maxHp}</span></div>
+    <div class="stat">🪙 ${S.gold}</div>
+    <div class="stat">🏯 Floor ${S.floor}<span class="sub">/ ${FLOORS}</span></div>
+    <div class="stat"><span class="sub">seed</span> ${esc(S.seed)}</div>
+    <div class="spacer"></div>
+    <div class="relic-row">${relics}</div>
+    <div class="potion-row">${potions}</div>
+    <button class="icon-btn" data-act="deck">🃏 Deck ${S.deck.length}</button>
+    <button class="icon-btn" data-act="mute">${isMuted() ? '🔇' : '🔊'}</button>
+  </div>`;
+}
+
+// ---------- screens ----------
+function titleScreen() {
+  const best = localStorage.getItem('emberfall-best');
+  return `<div class="title-wrap">
+    <div class="title-kicker">A roguelike deckbuilder climb</div>
+    <div class="title-name">EMBERFALL<br>RELIQUARY</div>
+    <p class="title-sub">Fifteen floors of banked coals and jealous relics. Read every
+      intent, spend three energy a turn, forge a deck from the ashes — and take the
+      Keeper's crown at the top.</p>
+    <button class="big-btn" data-act="start">🔥 BEGIN THE CLIMB</button>
+    <div class="seed-row">Seed <input id="seed-input" value="${esc(S.seed)}">
+      <span>${best ? `Best score: <b>${esc(best)}</b>` : 'Same seed, same reliquary.'}</span></div>
+    <div class="title-keys">Click a card, then its target · Keys 1–9 play · Space ends turn · D deck · M mute · Esc cancel</div>
+  </div>`;
+}
+
+function mapScreen() {
+  const open = reachableIds(S.map, S.nodeId);
+  const lines = [];
+  for (const row of S.map.floors) for (const n of row) for (const nextId of n.next) {
+    const m = S.map.byId[nextId];
+    const hot = open.includes(nextId) && (S.nodeId === n.id || !S.nodeId);
+    lines.push(`<line x1="${n.x * 100}" y1="${96 - (n.floor / (FLOORS - 1)) * 92}"
+      x2="${m.x * 100}" y2="${96 - (m.floor / (FLOORS - 1)) * 92}"
+      stroke="${hot ? '#ffd98a' : '#6b4f2a'}" stroke-width="${hot ? 0.55 : 0.3}"
+      stroke-dasharray="${hot ? '' : '1.2 1'}" opacity="${hot ? 0.95 : 0.55}"/>`);
+  }
+  const nodes = S.map.floors.flat().map((n) => {
+    const y = 96 - (n.floor / (FLOORS - 1)) * 92;
+    const cls = ['map-node', n.type, n.done ? 'done' : '',
+      S.nodeId === n.id ? 'here' : '', open.includes(n.id) ? 'open' : ''].join(' ');
+    return `<button class="${cls}" style="left:${n.x * 100}%;top:${y}%"
+      ${open.includes(n.id) ? `data-node="${n.id}"` : 'disabled'}
+      title="Floor ${n.floor + 1} — ${NODE_META[n.type].label}">${NODE_META[n.type].icon}</button>`;
+  }).join('');
+  const legend = Object.values(NODE_META)
+    .map((m) => `<div>${m.icon} ${m.label}</div>`).join('');
+  return `<div class="map-wrap">
+    <div class="map-title">THE RELIQUARY ASCENT</div>
+    <div class="map-sub">${esc(S.message || 'Choose a glowing node to climb.')}</div>
+    <div class="map-board">
+      <svg viewBox="0 0 100 100" preserveAspectRatio="none">${lines.join('')}</svg>
+      ${nodes}
+    </div>
+  </div><div class="map-legend">${legend}</div>`;
+}
+
+function battleScreen() {
+  const B = S.battle;
+  const enemies = B.enemies.map((e, i) => `
+    <div class="enemy ${e.def.tier === 'boss' ? 'boss' : ''} ${e.hp <= 0 ? 'dead' : ''}
+      ${S.selected >= 0 && e.hp > 0 ? 'targetable' : ''}"
+      data-enemy="${i}" data-anchor="enemy-${i}">
+      ${e.hp > 0 ? intentHtml(e) : ''}
+      <div class="enemy-figure">${e.def.icon}</div>
+      <div class="enemy-name">${esc(e.def.name)}</div>
+      <div class="hpbar"><div class="fill" style="width:${Math.max(0, (e.hp / e.maxHp) * 100)}%"></div>
+        <div class="label">❤️ ${Math.max(0, e.hp)} / ${e.maxHp}</div></div>
+      ${e.block > 0 ? `<div class="block-chip">🛡️ Block ${e.block}</div>` : ''}
+      <div class="status-row">${statusChips(e.status)}</div>
+    </div>`).join('');
+  const n = B.hand.length;
+  const hand = B.hand.map((held, i) => {
+    const card = CARD_BY_ID[held.id];
+    const rot = n > 1 ? (i - (n - 1) / 2) * 4.2 : 0;
+    const lift = Math.abs(i - (n - 1) / 2) * 7;
+    const cls = `${cardCost(card, held.up) > B.energy ? 'unplayable' : ''}
+      ${S.selected === i ? 'selected' : ''}`;
+    return cardHtml(held, cls)
+      .replace('data-card=', `data-hand="${i}" style="--rot:${rot}deg;--lift:${lift}px" data-card=`)
+      .replace('</div>', `<div class="key">${i + 1}</div></div>`);
+  }).join('');
+  const orbs = Array.from({ length: Math.max(B.maxEnergy, B.energy) }, (_, i) =>
+    `<div class="orb ${i < B.energy ? 'full' : ''}">🔥</div>`).join('');
+  const hint = S.selected >= 0 ? '🎯 Choose a target — Esc to cancel'
+    : B.node.type === 'boss' ? '👑 The Keeper guards the last relic. End this.'
+    : 'Read the intent banners. Spend your energy well.';
+  return `<div class="battle-field"><div class="floor-glow"></div>
+      <div class="hero" data-anchor="hero">
+        <div class="hero-figure">🧙‍♂️</div>
+        <div class="hero-name">The Ashen Climber</div>
+        <div class="hpbar"><div class="fill" style="width:${Math.max(0, (S.hp / S.maxHp) * 100)}%"></div>
+          <div class="label">❤️ ${Math.max(0, S.hp)} / ${S.maxHp}</div></div>
+        ${B.block > 0 ? `<div class="block-chip">🛡️ Block ${B.block}</div>` : ''}
+        <div class="status-row">${statusChips(B.status)}</div>
+      </div>
+      <div class="enemies">${enemies}</div>
+    </div>
+    <div class="hint">${hint}</div>
+    <div class="hand-zone">
+      <div class="energy"><div class="energy-orbs">${orbs}</div>
+        <div class="energy-label">${B.energy} / ${B.maxEnergy} ENERGY</div></div>
+      <div class="pile draw"><div class="n">${B.drawPile.length}</div><div class="t">Draw</div></div>
+      <div class="hand">${hand}</div>
+      <div class="pile discard"><div class="n">${B.discard.length}</div><div class="t">Discard</div></div>
+      <button class="end-turn" data-act="end" ${S.busy ? 'disabled' : ''}>END TURN ⏭️</button>
+    </div>`;
+}
+
+function rewardScreen() {
+  const R = S.reward;
+  const loot = [`<span class="loot-chip">🪙 +${R.gold} gold</span>`];
+  if (R.relic) loot.push(`<span class="loot-chip">${R.relic.icon} ${esc(R.relic.name)} — ${esc(R.relic.text)}</span>`);
+  if (R.potion) {
+    const p = POTIONS.find((x) => x.id === R.potion);
+    loot.push(`<span class="loot-chip">${p.icon} ${esc(p.name)}</span>`);
+  }
+  const title = R.treasure ? '💎 TREASURE!' : R.elite ? '💀 ELITE SLAIN!' : '⚔️ VICTORY!';
+  const cards = R.choices.map((id, i) =>
+    cardHtml(inst(id)).replace('data-card=', `data-reward="${i}" data-card=`)).join('');
+  return `<div class="panel"><h2>${title}</h2>
+    <p>${R.choices.length ? 'Forge your deck: add one card, or skip.' : 'The reliquary yields its prize.'}</p>
+    <div class="reward-loot">${loot.join('')}</div>
+    ${cards ? `<div class="card-row">${cards}</div>` : ''}
+    <button class="big-btn" data-act="skip-reward">${R.choices.length ? 'Skip card →' : 'Climb on →'}</button>
+  </div>`;
+}
+
+function shopScreen() {
+  const shop = S.shop;
+  const cards = shop.cards.map((item, i) => `<div class="shop-item ${item.sold ? 'sold' : ''}">
+      ${cardHtml(inst(item.id)).replace('data-card=', `data-shop-card="${i}" data-card=`)}
+      <div class="price">🪙 ${item.price}</div></div>`).join('');
+  const relic = shop.relic ? RELICS.find((r) => r.id === shop.relic) : null;
+  const potion = POTIONS.find((p) => p.id === shop.potion);
+  return `<div class="panel"><h2>🛒 THE EMBER MERCHANT</h2>
+    <p>“Everything here was pried from a dead climber's hands. Fair prices.”</p>
+    <div class="shop-grid">${cards}</div>
+    <div class="reward-loot">
+      ${relic ? `<button class="loot-chip" data-act="buy-relic" ${shop.relicSold ? 'disabled' : ''}>
+        ${relic.icon} ${esc(relic.name)} — ${esc(relic.text)} · 🪙 ${shop.relicPrice}</button>` : ''}
+      <button class="loot-chip" data-act="buy-potion" ${shop.potionSold ? 'disabled' : ''}>
+        ${potion.icon} ${esc(potion.name)} · 🪙 ${shop.potionPrice}</button>
+      <button class="loot-chip" data-act="remove-card" ${shop.removed ? 'disabled' : ''}>
+        🗑️ Remove a card · 🪙 75</button>
+    </div>
+    <button class="big-btn" data-act="leave">Leave shop →</button></div>`;
+}
+
+function restScreen() {
+  const heal = Math.floor(S.maxHp * 0.3);
+  return `<div class="panel" style="width:560px"><h2>🔥 CAMPFIRE</h2>
+    <p>Coals, quiet, and one moment to breathe before the next floor.</p>
+    <button class="choice-btn" data-act="rest-heal">🛌 Rest — heal ${heal} HP</button>
+    <button class="choice-btn" data-act="rest-upgrade">⚒️ Smith — upgrade a card</button>
+  </div>`;
+}
+
+function deckGridScreen(title, action) {
+  const cards = S.deck.map((held, i) =>
+    cardHtml(held).replace('data-card=', `data-deck-pick="${i}" data-card=`)).join('');
+  return `<div class="panel" style="width:980px"><h2>${title}</h2>
+    <div class="deck-grid">${cards}</div>
+    <button class="big-btn" data-act="${action}">Back</button></div>`;
+}
+
+function eventScreen() {
+  const ev = S.event;
+  return `<div class="panel" style="width:620px"><h2>${ev.icon} ${esc(ev.name)}</h2>
+    <p>${esc(ev.text)}</p>
+    ${ev.choices.map((c, i) =>
+      `<button class="choice-btn" data-event="${i}">${esc(c)}</button>`).join('')}
+  </div>`;
+}
+
+function endScreen(won) {
+  const best = localStorage.getItem('emberfall-best') || S.lastScore;
+  return `<div class="panel" style="width:600px">
+    <h2>${won ? '👑 THE RELIQUARY IS YOURS' : '💀 THE EMBERS CLAIM YOU'}</h2>
+    <p>${won ? 'The Keeper kneels. Every relic in the vault hums your name.'
+      : 'Your deck scatters like ash. The reliquary keeps what it catches.'}</p>
+    <div class="score-lines">
+      Floors climbed <b>${S.floor} / ${FLOORS}</b> · Foes slain <b>${S.kills}</b>
+      (elites <b>${S.elites}</b>)<br>
+      Gold <b>${S.gold}</b> · Deck <b>${S.deck.length} cards</b> ·
+      Relics <b>${S.relics.length}</b> · Seed <b>${esc(S.seed)}</b>
+    </div>
+    <div class="score-total">SCORE ${S.lastScore}</div>
+    <p>Best score: ${esc(best)}</p>
+    <button class="big-btn" data-act="again">🔥 CLIMB AGAIN</button></div>`;
+}
+
+export function render() {
+  const screens = {
+    title: titleScreen, map: mapScreen, battle: battleScreen,
+    reward: rewardScreen, shop: shopScreen, rest: restScreen,
+    event: eventScreen, victory: () => endScreen(true),
+    defeat: () => endScreen(false),
+    upgrade: () => deckGridScreen('⚒️ CHOOSE A CARD TO UPGRADE', 'leave'),
+    remove: () => deckGridScreen('🗑️ CHOOSE A CARD TO REMOVE', 'back-shop'),
+  };
+  let html = (S.screen === 'title' ? '' : topbar()) +
+    `<div class="stage">${(screens[S.screen] || mapScreen)()}</div>`;
+  if (S.overlay === 'deck') {
+    html += `<div class="panel" style="width:980px;z-index:50"><h2>🃏 YOUR DECK (${S.deck.length})</h2>
+      <div class="deck-grid">${S.deck.map((h) => cardHtml(h)).join('')}</div>
+      <button class="big-btn" data-act="close-deck">Close (D)</button></div>`;
+  }
+  $app.innerHTML = html;
+}
+
+// ---------- input ----------
+$app.addEventListener('click', (ev) => {
+  const t = ev.target.closest('[data-act],[data-node],[data-hand],[data-enemy],' +
+    '[data-reward],[data-shop-card],[data-event],[data-deck-pick],[data-potion]');
+  if (!t) return;
+  if (t.dataset.potion !== undefined) return usePotion(Number(t.dataset.potion));
+  if (t.dataset.node) { sfx.click(); return enterNode(S.map.byId[t.dataset.node]); }
+  if (t.dataset.hand !== undefined) return playCard(Number(t.dataset.hand));
+  if (t.dataset.enemy !== undefined) {
+    if (S.selected >= 0) playCard(S.selected, Number(t.dataset.enemy));
+    return;
+  }
+  if (t.dataset.reward !== undefined) {
+    S.deck.push(inst(S.reward.choices[Number(t.dataset.reward)]));
+    S.message = 'Card added to your deck. The climb continues.';
+    S.screen = 'map'; sfx.play(); return render();
+  }
+  if (t.dataset.shopCard !== undefined) {
+    const item = S.shop.cards[Number(t.dataset.shopCard)];
+    if (!item.sold && S.gold >= item.price) {
+      S.gold -= item.price; item.sold = true;
+      S.deck.push(inst(item.id)); sfx.gold();
+    }
+    return render();
+  }
+  if (t.dataset.event !== undefined) return eventChoice(Number(t.dataset.event));
+  if (t.dataset.deckPick !== undefined) {
+    const held = S.deck[Number(t.dataset.deckPick)];
+    if (S.screen === 'upgrade' && !held.up) {
+      held.up = true;
+      S.message = `${CARD_BY_ID[held.id].name} upgraded at the campfire.`;
+      S.screen = 'map'; sfx.buff();
+    } else if (S.screen === 'remove') {
+      S.deck.splice(Number(t.dataset.deckPick), 1);
+      S.shop.removed = true;
+      S.screen = 'shop'; sfx.click();
+    }
+    return render();
+  }
+  const act = t.dataset.act;
+  if (act === 'start') {
+    const v = document.getElementById('seed-input')?.value.trim();
+    newRun(v === '' || v === undefined ? S.rng.int(1, 99999) : (Number(v) || v));
+    sfx.buff(); render();
+  }
+  if (act === 'again') { S.screen = 'title'; render(); }
+  if (act === 'end') endTurn();
+  if (act === 'deck') { S.overlay = 'deck'; render(); }
+  if (act === 'close-deck') { S.overlay = null; render(); }
+  if (act === 'mute') { setMuted(!isMuted()); render(); }
+  if (act === 'skip-reward' || act === 'leave') {
+    S.message = 'Choose a glowing node to climb.';
+    S.screen = 'map'; render();
+  }
+  if (act === 'back-shop') { S.screen = 'shop'; render(); }
+  if (act === 'rest-heal') {
+    healPlayer(Math.floor(S.maxHp * 0.3));
+    S.message = 'Rested by the coals. Onward.';
+    S.screen = 'map'; sfx.heal(); render();
+  }
+  if (act === 'rest-upgrade') { S.screen = 'upgrade'; render(); }
+  if (act === 'buy-relic' && S.gold >= S.shop.relicPrice && !S.shop.relicSold) {
+    S.gold -= S.shop.relicPrice; S.shop.relicSold = true;
+    gainRelic(S.shop.relic); sfx.gold(); render();
+  }
+  if (act === 'buy-potion' && S.gold >= S.shop.potionPrice && !S.shop.potionSold) {
+    if (gainPotion(S.shop.potion)) {
+      S.gold -= S.shop.potionPrice; S.shop.potionSold = true; sfx.gold();
+    }
+    render();
+  }
+  if (act === 'remove-card' && S.gold >= 75 && !S.shop.removed) {
+    S.gold -= 75; S.screen = 'remove'; render();
+  }
 });
 
-// Drifting embers behind everything — one canvas, no assets.
-(function embers() {
-  const cv = $('#embers'), ctx = cv.getContext('2d');
-  let W, H; const parts = [];
-  function size() { W = cv.width = innerWidth; H = cv.height = innerHeight; }
-  size(); addEventListener('resize', size);
-  for (let i = 0; i < 70; i++) parts.push({
-    x: Math.random(), y: Math.random(), r: 0.8 + Math.random() * 2.2,
-    s: 0.0004 + Math.random() * 0.0012, drift: Math.random() * 6.28,
-  });
-  (function tick(t) {
-    ctx.clearRect(0, 0, W, H);
-    for (const p of parts) {
-      p.y -= p.s; p.drift += 0.008;
-      if (p.y < -0.02) { p.y = 1.02; p.x = Math.random(); }
-      const x = (p.x + Math.sin(p.drift) * 0.008) * W, y = p.y * H;
-      const glow = 0.35 + 0.3 * Math.sin(t / 480 + p.drift * 3);
-      ctx.beginPath(); ctx.arc(x, y, p.r, 0, 6.29);
-      ctx.fillStyle = `rgba(255,${140 + (glow * 90) | 0},60,${glow})`; ctx.fill();
-    }
-    requestAnimationFrame(tick);
-  })(0);
-})();
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'm' || ev.key === 'M') { setMuted(!isMuted()); render(); }
+  if (ev.key === 'd' || ev.key === 'D') {
+    S.overlay = S.overlay === 'deck' ? null : 'deck'; render();
+  }
+  if (ev.key === 'Escape') { S.selected = -1; S.overlay = null; render(); }
+  if (S.screen !== 'battle') return;
+  if (ev.key === ' ') { ev.preventDefault(); endTurn(); }
+  const n = Number(ev.key);
+  if (n >= 1 && n <= 9 && S.battle.hand[n - 1]) playCard(n - 1);
+});
 
-render();
-// Screenshot scenes (?shot=cover|map|reward|boss) pose a rich mid-run state so
-// the hand-in screenshots show the real game at its most complete.
-applyShot({ G, startRun, startCombat, render, gainRelic });
+// ---------- ember particles ----------
+function embers() {
+  const canvas = document.getElementById('embers');
+  const ctx = canvas.getContext('2d');
+  let W; let H;
+  const resize = () => { W = canvas.width = innerWidth; H = canvas.height = innerHeight; };
+  resize();
+  addEventListener('resize', resize);
+  const motes = Array.from({ length: 90 }, () => ({
+    x: Math.random(), y: Math.random(), r: 0.8 + Math.random() * 2.4,
+    v: 0.0004 + Math.random() * 0.0012, sway: Math.random() * Math.PI * 2,
+  }));
+  const frame = (t) => {
+    ctx.clearRect(0, 0, W, H);
+    for (const m of motes) {
+      m.y -= m.v;
+      if (m.y < -0.02) { m.y = 1.02; m.x = Math.random(); }
+      const x = (m.x + Math.sin(t / 1600 + m.sway) * 0.008) * W;
+      const glow = ctx.createRadialGradient(x, m.y * H, 0, x, m.y * H, m.r * 5);
+      glow.addColorStop(0, 'rgba(255,190,90,0.85)');
+      glow.addColorStop(1, 'rgba(255,120,30,0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(x, m.y * H, m.r * 5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+}
+
+// Boot: screenshot scenes take over when ?shot= is present.
+const params = new URLSearchParams(location.search);
+if (params.has('shot')) {
+  document.body.classList.add('shot');
+  import('./shots.js').then((m) => m.setupShot(params.get('shot'), params.get('seed')));
+} else {
+  S.seed = Math.floor(Math.random() * 90000) + 1000;
+  render();
+}
+embers();
